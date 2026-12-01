@@ -8,8 +8,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use fadunar_lib::core::{
-        build_target_relative_path, extract_work_id, reserve_target_dir, resolve_zip_entry_path,
-        sanitize_path_segment, strip_html_tags, WorkId, WorkMetadata,
+        build_target_relative_path, extract_template_tokens, extract_work_id, reserve_target_dir,
+        resolve_zip_entry_path, sanitize_path_segment, strip_html_tags, WorkId, WorkMetadata,
+    };
+    use fadunar_lib::metadata::{
+        build_fallback_metadata, evaluate_completeness, merge_dlsite_fields,
+        parse_dlsite_ajax_json, parse_dlsite_html, parse_fanza_html, MetadataIssueKind,
+        ParsedWorkFields,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -111,5 +116,211 @@ mod tests {
         assert_eq!(second, Some(temp_root.join("Circle").join("Work (2)")));
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn extracts_template_tokens_in_order_and_deduplicates() {
+        assert_eq!(
+            extract_template_tokens("$AUTHOR/$TITLE"),
+            vec!["$AUTHOR", "$TITLE"]
+        );
+        assert_eq!(
+            extract_template_tokens("[$CIRCLE] $TITLE$ID/$FOO/$CIRCLE/$CV"),
+            vec!["$CIRCLE", "$TITLE", "$ID", "$CV"]
+        );
+        assert!(extract_template_tokens("fixed/folder/$UNKNOWN").is_empty());
+    }
+
+    #[test]
+    fn parses_dlsite_ajax_json_shapes() {
+        let valid_json = include_str!("../tests/fixtures/dlsite_ajax_valid.json");
+        let parsed = parse_dlsite_ajax_json("RJ123456", valid_json).unwrap();
+        assert_eq!(parsed.circle.as_deref(), Some("Alpha & Beta"));
+        assert_eq!(parsed.title.as_deref(), Some("Sample \"Work\" '01'"));
+        assert_eq!(parsed.date.as_deref(), Some("2025-04-01"));
+
+        let obj_json = r#"{"RJ123456":{"maker_name":"CircleObj","work_name":"TitleObj","regist_date":"2026-01-02 00:00:00"}}"#;
+        let obj_parsed = parse_dlsite_ajax_json("RJ123456", obj_json).unwrap();
+        assert_eq!(obj_parsed.circle.as_deref(), Some("CircleObj"));
+        assert_eq!(obj_parsed.title.as_deref(), Some("TitleObj"));
+        assert_eq!(obj_parsed.date.as_deref(), Some("2026-01-02"));
+
+        let empty_arr = include_str!("../tests/fixtures/dlsite_ajax_not_found.json");
+        assert_eq!(
+            parse_dlsite_ajax_json("RJ999999", empty_arr),
+            Err(MetadataIssueKind::NotFoundPage)
+        );
+        assert_eq!(
+            parse_dlsite_ajax_json("RJ999999", "[]"),
+            Err(MetadataIssueKind::NotFoundPage)
+        );
+    }
+
+    #[test]
+    fn parses_dlsite_html_and_merges_with_ajax_precedence() {
+        let valid_html = include_str!("../tests/fixtures/dlsite_work_valid.html");
+        let html_fields = parse_dlsite_html(
+            "https://www.dlsite.com/maniax/work/=/product_id/RJ123456.html",
+            valid_html,
+        )
+        .unwrap();
+        assert_eq!(html_fields.title.as_deref(), Some("テスト作品"));
+        assert_eq!(html_fields.circle.as_deref(), Some("テストサークル"));
+        assert_eq!(html_fields.author.as_deref(), Some("作者A"));
+        assert_eq!(html_fields.date.as_deref(), Some("2025-01-05"));
+        assert_eq!(html_fields.cv.as_deref(), Some("声優X / 声優Y"));
+        assert_eq!(html_fields.genre.as_deref(), Some("音声 ASMR"));
+        assert_eq!(html_fields.series.as_deref(), Some("テストシリーズ"));
+
+        let ajax_fields = parse_dlsite_ajax_json(
+            "RJ123456",
+            include_str!("../tests/fixtures/dlsite_ajax_valid.json"),
+        )
+        .unwrap();
+        let merged = merge_dlsite_fields(Some(ajax_fields), Some(html_fields));
+        assert_eq!(merged.title.as_deref(), Some("Sample \"Work\" '01'"));
+        assert_eq!(merged.circle.as_deref(), Some("Alpha & Beta"));
+        assert_eq!(merged.date.as_deref(), Some("2025-04-01"));
+        assert_eq!(merged.author.as_deref(), Some("作者A"));
+        assert_eq!(merged.cv.as_deref(), Some("声優X / 声優Y"));
+
+        let fallback_html = include_str!("../tests/fixtures/dlsite_work_missing_optional.html");
+        let html_only = parse_dlsite_html(
+            "https://www.dlsite.com/maniax/work/=/product_id/RJ777777.html",
+            fallback_html,
+        )
+        .unwrap();
+        let merged_html_only = merge_dlsite_fields(None, Some(html_only));
+        assert_eq!(
+            merged_html_only.title.as_deref(),
+            Some("HTMLのみ作品 & Vol.1")
+        );
+        assert_eq!(merged_html_only.circle.as_deref(), Some("サークルB"));
+        assert_eq!(merged_html_only.date.as_deref(), Some("2024-12-03"));
+        assert_eq!(merged_html_only.author, None);
+        assert_eq!(merged_html_only.cv, None);
+        assert_eq!(merged_html_only.series, None);
+        assert!(evaluate_completeness(&merged_html_only, "$AUTHOR/$TITLE").is_ok());
+    }
+
+    #[test]
+    fn parses_fanza_html_including_parenthesized_titles() {
+        let valid_html = include_str!("../tests/fixtures/fanza_work_valid.html");
+        let valid = parse_fanza_html(
+            "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_123456/",
+            valid_html,
+        )
+        .unwrap();
+        assert_eq!(valid.title.as_deref(), Some("FANZA通常作品"));
+        assert_eq!(valid.circle.as_deref(), Some("FANZAサークル"));
+        assert_eq!(valid.author.as_deref(), Some("原画家A"));
+        assert_eq!(valid.date.as_deref(), Some("2025-02-14"));
+        assert_eq!(valid.genre.as_deref(), Some("ボイス"));
+        assert_eq!(valid.cv.as_deref(), Some("CV太郎"));
+        assert_eq!(valid.series.as_deref(), Some("FANZAシリーズ"));
+
+        let paren_html = include_str!("../tests/fixtures/fanza_work_paren_title.html");
+        let paren = parse_fanza_html(
+            "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_654321/",
+            paren_html,
+        )
+        .unwrap();
+        assert_eq!(paren.title.as_deref(), Some("タイトル (完全版)"));
+        assert_eq!(paren.circle.as_deref(), Some("括弧サークル"));
+        assert_eq!(paren.author.as_deref(), Some("著者B"));
+        assert_eq!(paren.date.as_deref(), Some("2025-03-01"));
+    }
+
+    #[test]
+    fn detects_age_gates_via_html_and_redirect_url() {
+        let dlsite_gate = include_str!("../tests/fixtures/dlsite_age_gate.html");
+        assert_eq!(
+            parse_dlsite_html(
+                "https://www.dlsite.com/maniax/work/=/product_id/RJ123456.html",
+                dlsite_gate
+            ),
+            Err(MetadataIssueKind::AgeGateOrBlocked)
+        );
+        assert_eq!(
+            parse_dlsite_html(
+                "https://www.dlsite.com/maniax/age_check/=/product_id/RJ123456.html",
+                "<title>Valid Lookalike [Circle] | DLsite</title>"
+            ),
+            Err(MetadataIssueKind::AgeGateOrBlocked)
+        );
+
+        let fanza_gate = include_str!("../tests/fixtures/fanza_age_gate.html");
+        assert_eq!(
+            parse_fanza_html(
+                "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_123456/",
+                fanza_gate
+            ),
+            Err(MetadataIssueKind::AgeGateOrBlocked)
+        );
+        assert_eq!(
+            parse_fanza_html(
+                "https://www.dmm.co.jp/age_check/=/declared=no/",
+                "<title>Title(Circle)｜FANZA同人</title>"
+            ),
+            Err(MetadataIssueKind::AgeGateOrBlocked)
+        );
+    }
+
+    #[test]
+    fn evaluates_completeness_and_sentinel_mapping() {
+        let missing_core = ParsedWorkFields {
+            title: Some("OnlyTitle".into()),
+            circle: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_completeness(&missing_core, "$TITLE"),
+            Err(MetadataIssueKind::CoreParseMiss)
+        );
+
+        let fields = ParsedWorkFields {
+            title: Some("Title".into()),
+            circle: Some("Circle".into()),
+            author: None,
+            date: None,
+            cv: None,
+            genre: Some("Audio".into()),
+            series: None,
+        };
+        assert!(evaluate_completeness(&fields, "$AUTHOR/$GENRE/$TITLE").is_ok());
+        assert_eq!(
+            evaluate_completeness(&fields, "$SERIES/$CV/$SERIES/$DATE/$TITLE"),
+            Err(MetadataIssueKind::TemplateFieldsMissing(vec![
+                "$SERIES".into(),
+                "$CV".into(),
+                "$DATE".into()
+            ]))
+        );
+
+        let meta = fields.into_work_metadata();
+        assert_eq!(meta.author, "UnknownAuthor");
+        assert_eq!(meta.date, "UnknownDate");
+        assert_eq!(meta.circle, "Circle");
+        assert_eq!(meta.cv, "");
+        assert_eq!(meta.series, "");
+        let rel = build_target_relative_path("$AUTHOR/$TITLE", "RJ123456", &meta).unwrap();
+        assert_eq!(rel, PathBuf::from("Circle").join("Title"));
+    }
+
+    #[test]
+    fn builds_fallback_metadata_cleanly() {
+        let id_rj = WorkId::Dlsite("RJ123456".into());
+        let with_id = build_fallback_metadata("[RJ123456] foo.ZIP", &id_rj);
+        assert_eq!(with_id.title, "[RJ123456] foo");
+        assert_eq!(with_id.circle, "UnknownCircle");
+        assert_eq!(with_id.author, "UnknownAuthor");
+        assert_eq!(with_id.date, "UnknownDate");
+
+        let id_fanza = WorkId::Fanza("d_987654".into());
+        let without_id = build_fallback_metadata("archive_name.zip", &id_fanza);
+        assert_eq!(without_id.title, "archive_name [d_987654]");
+
+        let empty_stem = build_fallback_metadata(".zip", &id_rj);
+        assert_eq!(empty_stem.title, "RJ123456");
     }
 }

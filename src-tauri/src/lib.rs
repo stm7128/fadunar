@@ -1,54 +1,40 @@
 pub mod core;
+pub mod metadata;
 
 use core::{
-    build_target_relative_path, decode_html_entities, extract_work_id, reserve_target_dir,
-    resolve_zip_entry_path, sanitize_path_segment, strip_html_tags, WorkId, WorkMetadata,
+    build_target_relative_path, extract_work_id, reserve_target_dir, resolve_zip_entry_path,
+    sanitize_path_segment, WorkId, WorkMetadata,
 };
-use regex::Regex;
+use metadata::{
+    build_fallback_metadata, evaluate_completeness, merge_dlsite_fields, parse_dlsite_ajax_json,
+    parse_dlsite_html, parse_fanza_html, MetadataIssueKind, ParsedWorkFields,
+};
 use serde::Serialize;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
+use tokio::sync::Semaphore;
 
-// DLSite HTML scraping regexes
-static DLSITE_TITLE_CIRCLE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<title>.*?\[(.*?)\]\s*\|\s*DLsite.*?</title>").unwrap());
-static DLSITE_BRAND_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)<span itemprop="brand" class="maker_name">\s*<a[^>]*>(.*?)</a>"#).unwrap()
-});
-static DLSITE_MAKER_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?s)<span class="maker_name">\s*<a[^>]*>(.*?)</a>"#).unwrap());
-static DLSITE_AUTHOR_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<th>作者</th>\s*<td>(.*?)</td>").unwrap());
-static DLSITE_CV_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<th>声優</th>\s*<td>(.*?)</td>").unwrap());
-static DLSITE_GENRE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<th>ジャンル</th>\s*<td>(.*?)</td>").unwrap());
-static DLSITE_SERIES_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<th>シリーズ名</th>\s*<td>(.*?)</td>").unwrap());
-
-// Fanza HTML scraping regexes
-static FANZA_TITLE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<title>(.*?)\((.*?)\)｜FANZA同人</title>").unwrap());
-static FANZA_TITLE_FALLBACK_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<title>(.*?)</title>").unwrap());
-static FANZA_AUTHOR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<dt>原画</dt>\s*<dd>(.*?)</dd>|<dt>著者</dt>\s*<dd>(.*?)</dd>|<dt>作者</dt>\s*<dd>(.*?)</dd>").unwrap()
-});
-static FANZA_DATE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<dt>配信開始日</dt>\s*<dd>(.*?)</dd>").unwrap());
-static FANZA_GENRE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<dt>ジャンル</dt>\s*<dd>(.*?)</dd>").unwrap());
-static FANZA_CV_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<dt>声優</dt>\s*<dd>(.*?)</dd>").unwrap());
-static FANZA_SERIES_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<dt>シリーズ名</dt>\s*<dd>(.*?)</dd>").unwrap());
+struct MetadataRuntimeState {
+    client: reqwest::Client,
+    dlsite_semaphore: Semaphore,
+    fanza_semaphore: Semaphore,
+}
 
 // --- IPC Payloads ---
+
+#[derive(Serialize)]
+struct ResolveMetadataResult {
+    work_id: String,
+    ready: bool,
+    metadata: Option<WorkMetadata>,
+    fallback_preview: String,
+    issue_kind: Option<MetadataIssueKind>,
+    issue_message: Option<String>,
+}
 
 #[derive(Serialize)]
 struct ProcessResult {
@@ -57,6 +43,7 @@ struct ProcessResult {
     output_path: Option<String>,
     title: Option<String>,
     skipped: bool,
+    is_fallback: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -147,144 +134,118 @@ fn extract_zip_to_dir(
 
 // --- Metadata Fetchers ---
 
-async fn fetch_dlsite_metadata(
+async fn fetch_text_with_retry(
     client: &reqwest::Client,
-    rj_code: &str,
-    default_title: &str,
-) -> WorkMetadata {
-    let mut meta = WorkMetadata::new(default_title);
+    semaphore: &Semaphore,
+    url: &str,
+    cookie: Option<&str>,
+) -> Result<(String, String), MetadataIssueKind> {
+    let _permit = semaphore
+        .acquire()
+        .await
+        .map_err(|_| MetadataIssueKind::NetworkOrTimeout)?;
 
+    for attempt in 0..=1 {
+        let mut req = client.get(url);
+        if let Some(cookie_val) = cookie {
+            req = req.header("Cookie", cookie_val);
+        }
+
+        match req.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    let final_url = response.url().to_string();
+                    let body = response
+                        .text()
+                        .await
+                        .map_err(|_| MetadataIssueKind::NetworkOrTimeout)?;
+                    return Ok((final_url, body));
+                }
+
+                let code = status.as_u16();
+                if attempt == 0 && (code == 429 || code == 503) {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    continue;
+                }
+                return Err(MetadataIssueKind::HttpStatus(code));
+            }
+            Err(err) => {
+                if attempt == 0 && (err.is_timeout() || err.is_connect()) {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    continue;
+                }
+                return Err(MetadataIssueKind::NetworkOrTimeout);
+            }
+        }
+    }
+
+    Err(MetadataIssueKind::NetworkOrTimeout)
+}
+
+async fn resolve_dlsite_fields(
+    state: &MetadataRuntimeState,
+    rj_code: &str,
+) -> Result<ParsedWorkFields, MetadataIssueKind> {
     let api_url = format!(
         "https://www.dlsite.com/maniax/product/info/ajax?product_id={}",
         rj_code
     );
-    if let Ok(response) = client.get(&api_url).send().await {
-        if response.status().is_success() {
-            if let Ok(json) = response.json::<serde_json::Value>().await {
-                let product_info =
-                    if let Some(arr) = json.get(rj_code).and_then(|v| v.as_array()) {
-                        arr.first()
-                    } else {
-                        json.get(rj_code)
-                    };
-
-                if let Some(info) = product_info {
-                    if let Some(maker) = info.get("maker_name").and_then(|m| m.as_str()) {
-                        meta.circle = decode_html_entities(maker).trim().to_string();
-                    }
-                    if let Some(work) = info.get("work_name").and_then(|w| w.as_str()) {
-                        meta.title = decode_html_entities(work).trim().to_string();
-                    }
-                    if let Some(reg_date) = info.get("regist_date").and_then(|d| d.as_str()) {
-                        meta.date = reg_date.split(' ').next().unwrap_or("UnknownDate").to_string();
-                    }
-                }
-            }
-        }
-    }
+    let ajax_res = match fetch_text_with_retry(
+        &state.client,
+        &state.dlsite_semaphore,
+        &api_url,
+        None,
+    )
+    .await
+    {
+        Ok((_, json_text)) => parse_dlsite_ajax_json(rj_code, &json_text),
+        Err(err) => Err(err),
+    };
 
     let html_url = format!(
         "https://www.dlsite.com/maniax/work/=/product_id/{}.html",
         rj_code
     );
-    if let Ok(response) = client
-        .get(&html_url)
-        .header("Cookie", "adultchecked=1")
-        .send()
-        .await
+    let html_res = match fetch_text_with_retry(
+        &state.client,
+        &state.dlsite_semaphore,
+        &html_url,
+        Some("adultchecked=1"),
+    )
+    .await
     {
-        if response.status().is_success() {
-            if let Ok(html) = response.text().await {
-                if meta.circle == "UnknownCircle" {
-                    if let Some(cap) = DLSITE_TITLE_CIRCLE_REGEX.captures(&html) {
-                        meta.circle = strip_html_tags(&cap[1]);
-                    } else if let Some(cap) = DLSITE_BRAND_REGEX.captures(&html) {
-                        meta.circle = strip_html_tags(&cap[1]);
-                    } else if let Some(cap) = DLSITE_MAKER_REGEX.captures(&html) {
-                        meta.circle = strip_html_tags(&cap[1]);
-                    }
-                }
-                if let Some(cap) = DLSITE_AUTHOR_REGEX.captures(&html) {
-                    let parsed = strip_html_tags(&cap[1]);
-                    if !parsed.is_empty() {
-                        meta.author = parsed;
-                    }
-                }
-                if let Some(cap) = DLSITE_CV_REGEX.captures(&html) {
-                    meta.cv = strip_html_tags(&cap[1]);
-                }
-                if let Some(cap) = DLSITE_GENRE_REGEX.captures(&html) {
-                    meta.genre = strip_html_tags(&cap[1]);
-                }
-                if let Some(cap) = DLSITE_SERIES_REGEX.captures(&html) {
-                    meta.series = strip_html_tags(&cap[1]);
-                }
-            }
-        }
+        Ok((final_url, html)) => parse_dlsite_html(&final_url, &html),
+        Err(err) => Err(err),
+    };
+
+    if matches!(html_res, Err(MetadataIssueKind::AgeGateOrBlocked)) {
+        return Err(MetadataIssueKind::AgeGateOrBlocked);
     }
 
-    meta
+    match (ajax_res, html_res) {
+        (Ok(ajax_fields), Ok(html_fields)) => {
+            Ok(merge_dlsite_fields(Some(ajax_fields), Some(html_fields)))
+        }
+        (Ok(ajax_fields), Err(_)) => Ok(merge_dlsite_fields(Some(ajax_fields), None)),
+        (Err(_), Ok(html_fields)) => Ok(merge_dlsite_fields(None, Some(html_fields))),
+        (Err(ajax_err), Err(_html_err)) => Err(ajax_err),
+    }
 }
 
-async fn fetch_fanza_metadata(
-    client: &reqwest::Client,
+async fn resolve_fanza_fields(
+    state: &MetadataRuntimeState,
     fanza_id: &str,
-    default_title: &str,
-) -> WorkMetadata {
-    let mut meta = WorkMetadata::new(default_title);
-
+) -> Result<ParsedWorkFields, MetadataIssueKind> {
     let url = format!("https://www.dmm.co.jp/dc/doujin/-/detail/=/cid={}/", fanza_id);
-    if let Ok(response) = client
-        .get(&url)
-        .header("Cookie", "age_check_done=1")
-        .send()
-        .await
-    {
-        if response.status().is_success() {
-            if let Ok(html) = response.text().await {
-                if let Some(caps) = FANZA_TITLE_REGEX.captures(&html) {
-                    meta.title = strip_html_tags(&caps[1]);
-                    meta.circle = strip_html_tags(&caps[2]);
-                } else if let Some(cap) = FANZA_TITLE_FALLBACK_REGEX.captures(&html) {
-                    let full_title = strip_html_tags(&cap[1]);
-                    let cleaned = full_title.replace("｜FANZA同人", "").trim().to_string();
-                    if !cleaned.is_empty() {
-                        meta.title = cleaned;
-                    }
-                }
-                if let Some(cap) = FANZA_AUTHOR_REGEX.captures(&html) {
-                    let extracted = cap
-                        .get(1)
-                        .or(cap.get(2))
-                        .or(cap.get(3))
-                        .map_or("", |m| m.as_str());
-                    let parsed = strip_html_tags(extracted);
-                    if !parsed.is_empty() {
-                        meta.author = parsed;
-                    }
-                }
-                if let Some(cap) = FANZA_DATE_REGEX.captures(&html) {
-                    let parsed = strip_html_tags(&cap[1]);
-                    if let Some(date_part) = parsed.split(' ').next() {
-                        if !date_part.is_empty() {
-                            meta.date = date_part.replace('/', "-");
-                        }
-                    }
-                }
-                if let Some(cap) = FANZA_GENRE_REGEX.captures(&html) {
-                    meta.genre = strip_html_tags(&cap[1]);
-                }
-                if let Some(cap) = FANZA_CV_REGEX.captures(&html) {
-                    meta.cv = strip_html_tags(&cap[1]);
-                }
-                if let Some(cap) = FANZA_SERIES_REGEX.captures(&html) {
-                    meta.series = strip_html_tags(&cap[1]);
-                }
-            }
-        }
-    }
-
-    meta
+    let (final_url, html) = fetch_text_with_retry(
+        &state.client,
+        &state.fanza_semaphore,
+        &url,
+        Some("age_check_done=1"),
+    )
+    .await?;
+    parse_fanza_html(&final_url, &html)
 }
 
 // --- Commands ---
@@ -331,16 +292,78 @@ fn classify_dropped_files(paths: Vec<String>) -> DropClassification {
 }
 
 #[tauri::command]
+async fn resolve_metadata(
+    state: tauri::State<'_, MetadataRuntimeState>,
+    file_path_str: String,
+    template: String,
+) -> Result<ResolveMetadataResult, String> {
+    let zip_path = PathBuf::from(&file_path_str);
+    if !zip_path.exists() {
+        return Err("File does not exist".into());
+    }
+
+    let file_name = zip_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| String::from("Invalid file name"))?
+        .to_string();
+
+    let work_id = extract_work_id(&file_name).ok_or_else(|| {
+        format!(
+            "非対応のZIPファイルです (作品IDを検出できませんでした): {}",
+            file_name
+        )
+    })?;
+
+    let fallback_meta = build_fallback_metadata(&file_name, &work_id);
+    let fallback_rel = build_target_relative_path(&template, work_id.as_str(), &fallback_meta)?;
+    let fallback_preview = fallback_rel.to_string_lossy().into_owned();
+
+    let fields_result = match &work_id {
+        WorkId::Dlsite(rj_code) => resolve_dlsite_fields(state.inner(), rj_code).await,
+        WorkId::Fanza(fanza_id) => resolve_fanza_fields(state.inner(), fanza_id).await,
+    };
+
+    let resolved = fields_result.and_then(|fields| {
+        evaluate_completeness(&fields, &template)?;
+        Ok(fields.into_work_metadata())
+    });
+
+    match resolved {
+        Ok(metadata) => Ok(ResolveMetadataResult {
+            work_id: work_id.as_str().to_string(),
+            ready: true,
+            metadata: Some(metadata),
+            fallback_preview,
+            issue_kind: None,
+            issue_message: None,
+        }),
+        Err(issue) => {
+            let issue_message = Some(issue.to_user_message());
+            Ok(ResolveMetadataResult {
+                work_id: work_id.as_str().to_string(),
+                ready: false,
+                metadata: None,
+                fallback_preview,
+                issue_kind: Some(issue),
+                issue_message,
+            })
+        }
+    }
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-async fn process_zip(
+async fn extract_work_zip(
     app: tauri::AppHandle,
-    client: tauri::State<'_, reqwest::Client>,
     task_id: String,
     file_path_str: String,
     output_base: String,
     template: String,
+    metadata: Option<WorkMetadata>,
     duplicate_action: String,
     delete_original: bool,
+    is_fallback: bool,
 ) -> Result<ProcessResult, String> {
     if output_base.trim().is_empty() {
         return Err("デフォルト保存先フォルダが設定されていません".into());
@@ -358,12 +381,17 @@ async fn process_zip(
         .ok_or_else(|| String::from("Invalid file name"))?
         .to_string();
 
-    let work_id = extract_work_id(&file_name)
-        .ok_or_else(|| format!("非対応のZIPファイルです (作品IDを検出できませんでした): {}", file_name))?;
+    let work_id = extract_work_id(&file_name).ok_or_else(|| {
+        format!(
+            "非対応のZIPファイルです (作品IDを検出できませんでした): {}",
+            file_name
+        )
+    })?;
 
-    let meta = match &work_id {
-        WorkId::Dlsite(rj_code) => fetch_dlsite_metadata(client.inner(), rj_code, &file_name).await,
-        WorkId::Fanza(fanza_id) => fetch_fanza_metadata(client.inner(), fanza_id, &file_name).await,
+    let meta = if is_fallback {
+        build_fallback_metadata(&file_name, &work_id)
+    } else {
+        metadata.ok_or_else(|| String::from("メタデータが指定されていません"))?
     };
 
     let rel_path = build_target_relative_path(&template, work_id.as_str(), &meta)?;
@@ -386,6 +414,7 @@ async fn process_zip(
                 output_path: None,
                 title: Some(display_title),
                 skipped: true,
+                is_fallback,
             });
         };
 
@@ -408,6 +437,7 @@ async fn process_zip(
                     output_path: final_output_path,
                     title: final_title,
                     skipped: false,
+                    is_fallback,
                 });
             }
         }
@@ -418,6 +448,7 @@ async fn process_zip(
             output_path: final_output_path,
             title: final_title,
             skipped: false,
+            is_fallback,
         })
     })
     .await
@@ -460,14 +491,21 @@ pub fn run() {
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
+    let runtime_state = MetadataRuntimeState {
+        client: http_client,
+        dlsite_semaphore: Semaphore::new(2),
+        fanza_semaphore: Semaphore::new(2),
+    };
+
     tauri::Builder::default()
-        .manage(http_client)
+        .manage(runtime_state)
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             select_directory,
             classify_dropped_files,
-            process_zip,
+            resolve_metadata,
+            extract_work_zip,
             open_folder
         ])
         .run(tauri::generate_context!())

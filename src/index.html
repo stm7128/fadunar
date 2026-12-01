@@ -65,11 +65,26 @@
     <div id="drop-zone" class="panel">
       <p>ここにZIPファイルをドラッグ＆ドロップ</p>
 
-      <div id="queue-status-container">
+      <div id="queue-status-container" class="is-hidden">
         <span id="queue-progress-text">0 / 0 解凍済み</span>
       </div>
 
       <div id="progress-bars-container"></div>
+    </div>
+
+    <div id="held-panel" class="panel is-hidden">
+      <div class="held-header">
+        <div class="held-title-group">
+          <h2>要確認・保留中のアイテム</h2>
+          <span id="held-summary" class="held-summary">0件が保留中</span>
+        </div>
+        <div class="held-actions-bar">
+          <button id="btn-held-retry-all" type="button" class="btn-secondary-sm">すべて再試行</button>
+          <button id="btn-held-fallback-all" type="button" class="btn-warning-sm">すべてフォールバック解凍</button>
+          <button id="btn-held-skip-all" type="button" class="btn-danger-sm">すべてスキップ</button>
+        </div>
+      </div>
+      <div id="held-list"></div>
     </div>
 
     <div id="history-panel" class="panel">

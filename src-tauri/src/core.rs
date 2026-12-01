@@ -1,4 +1,5 @@
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -31,7 +32,7 @@ impl WorkId {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkMetadata {
     pub circle: String,
     pub author: String,
@@ -210,23 +211,57 @@ pub fn sanitize_path_segment(s: &str) -> String {
     cleaned
 }
 
+pub const TEMPLATE_TOKENS: [&str; 8] = [
+    "$AUTHOR", "$CIRCLE", "$TITLE", "$SERIES", "$GENRE", "$DATE", "$CV", "$ID",
+];
+
+pub fn extract_template_tokens(template: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let mut rest = template;
+
+    while let Some(dollar_idx) = rest.find('$') {
+        let after_dollar = &rest[dollar_idx..];
+        if let Some(&token) = TEMPLATE_TOKENS
+            .iter()
+            .find(|token| after_dollar.starts_with(*token))
+        {
+            if !found.contains(&token) {
+                found.push(token);
+            }
+            rest = &after_dollar[token.len()..];
+        } else {
+            rest = &after_dollar[1..];
+        }
+    }
+
+    found
+}
+
+fn template_token_value<'a>(
+    token: &str,
+    id: &'a str,
+    author_val: &'a str,
+    meta: &'a WorkMetadata,
+) -> &'a str {
+    match token {
+        "$AUTHOR" => author_val,
+        "$CIRCLE" => &meta.circle,
+        "$TITLE" => &meta.title,
+        "$SERIES" => &meta.series,
+        "$GENRE" => &meta.genre,
+        "$DATE" => &meta.date,
+        "$CV" => &meta.cv,
+        "$ID" => id,
+        _ => "",
+    }
+}
+
 fn expand_template_segment(raw_segment: &str, id: &str, meta: &WorkMetadata) -> String {
     let author_val = if meta.author == "UnknownAuthor" {
         &meta.circle
     } else {
         &meta.author
     };
-
-    let tokens: [(&str, &str); 8] = [
-        ("$AUTHOR", author_val),
-        ("$CIRCLE", &meta.circle),
-        ("$TITLE", &meta.title),
-        ("$SERIES", &meta.series),
-        ("$GENRE", &meta.genre),
-        ("$DATE", &meta.date),
-        ("$CV", &meta.cv),
-        ("$ID", id),
-    ];
 
     let mut out = String::with_capacity(raw_segment.len());
     let mut rest = raw_segment;
@@ -235,11 +270,11 @@ fn expand_template_segment(raw_segment: &str, id: &str, meta: &WorkMetadata) -> 
         out.push_str(&rest[..dollar_idx]);
         let after_dollar = &rest[dollar_idx..];
 
-        if let Some((token, value)) = tokens
+        if let Some(&token) = TEMPLATE_TOKENS
             .iter()
-            .find(|(token, _)| after_dollar.starts_with(token))
+            .find(|token| after_dollar.starts_with(*token))
         {
-            out.push_str(value);
+            out.push_str(template_token_value(token, id, author_val, meta));
             rest = &after_dollar[token.len()..];
         } else {
             out.push('$');
