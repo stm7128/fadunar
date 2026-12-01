@@ -51,6 +51,12 @@ static FANZA_CV_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<dt>声優</dt>\s*<dd>(.*?)</dd>").unwrap());
 static FANZA_SERIES_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<dt>シリーズ名</dt>\s*<dd>(.*?)</dd>").unwrap());
+static LD_JSON_SCRIPT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)<script\s+(?:[^>]*\s+)?type\s*=\s*(?:"application/ld\+json"|'application/ld\+json'|application/ld\+json)(?:\s[^>]*)?>(.*?)</script\s*>"#,
+    )
+    .unwrap()
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum MetadataIssueKind {
@@ -118,6 +124,108 @@ fn normalize_field(value: impl AsRef<str>) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+fn normalize_valid_ld_field(raw: &str) -> Option<String> {
+    normalize_field(decode_html_entities(raw)).filter(|s| !sanitize_path_segment(s).is_empty())
+}
+
+#[derive(Default)]
+struct FanzaLdJsonFields {
+    product_title: Option<String>,
+    product_circle: Option<String>,
+    breadcrumb_title: Option<String>,
+    breadcrumb_circle: Option<String>,
+}
+
+fn clean_ld_json_payload(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in ["//<![CDATA[", "<![CDATA["] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    for suffix in ["//]]>", "]]>"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest.trim_end();
+            break;
+        }
+    }
+    s.trim_end_matches(';').trim_end()
+}
+
+fn extract_fanza_ld_json_fields(html: &str) -> FanzaLdJsonFields {
+    let mut fields = FanzaLdJsonFields::default();
+
+    for cap in LD_JSON_SCRIPT_REGEX.captures_iter(html) {
+        let cleaned = clean_ld_json_payload(&cap[1]);
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(cleaned) else {
+            continue;
+        };
+        if !value.is_object() {
+            continue;
+        }
+
+        match value.get("@type").and_then(|v| v.as_str()) {
+            Some("Product") => {
+                if fields.product_title.is_none() {
+                    fields.product_title = value
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .and_then(normalize_valid_ld_field);
+                }
+                if fields.product_circle.is_none() {
+                    fields.product_circle = value
+                        .get("brand")
+                        .and_then(|b| b.get("name"))
+                        .and_then(|v| v.as_str())
+                        .and_then(normalize_valid_ld_field);
+                }
+            }
+            Some("BreadcrumbList") => {
+                let Some(items) = value.get("itemListElement").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for entry in items {
+                    let Some(item) = entry.get("item") else {
+                        continue;
+                    };
+                    let Some(id) = item.get("@id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Some(name_raw) = item.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+
+                    if fields.breadcrumb_circle.is_none() && id.contains("article=maker") {
+                        fields.breadcrumb_circle = normalize_valid_ld_field(name_raw);
+                    }
+                    if fields.breadcrumb_title.is_none() && id.contains("/detail/=/cid=") {
+                        fields.breadcrumb_title = normalize_valid_ld_field(name_raw);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fields
+}
+
+fn extract_fanza_title_tag(html: &str) -> (Option<String>, Option<String>) {
+    if let Some(caps) = FANZA_TITLE_REGEX.captures(html) {
+        (
+            normalize_field(strip_html_tags(&caps[1]).trim()),
+            normalize_field(strip_html_tags(&caps[2])),
+        )
+    } else if let Some(cap) = FANZA_TITLE_FALLBACK_REGEX.captures(html) {
+        let full_title = strip_html_tags(&cap[1]);
+        let cleaned = full_title.replace("｜FANZA同人", "");
+        (normalize_field(cleaned), None)
+    } else {
+        (None, None)
     }
 }
 
@@ -240,18 +348,15 @@ pub fn parse_fanza_html(
         return Err(MetadataIssueKind::NotFoundPage);
     }
 
-    let (title, circle) = if let Some(caps) = FANZA_TITLE_REGEX.captures(html) {
-        (
-            normalize_field(strip_html_tags(&caps[1]).trim()),
-            normalize_field(strip_html_tags(&caps[2])),
-        )
-    } else if let Some(cap) = FANZA_TITLE_FALLBACK_REGEX.captures(html) {
-        let full_title = strip_html_tags(&cap[1]);
-        let cleaned = full_title.replace("｜FANZA同人", "");
-        (normalize_field(cleaned), None)
-    } else {
-        (None, None)
-    };
+    let ld_fields = extract_fanza_ld_json_fields(html);
+    let mut title = ld_fields.product_title.or(ld_fields.breadcrumb_title);
+    let mut circle = ld_fields.product_circle.or(ld_fields.breadcrumb_circle);
+
+    if title.is_none() || circle.is_none() {
+        let (tag_title, tag_circle) = extract_fanza_title_tag(html);
+        title = title.or(tag_title);
+        circle = circle.or(tag_circle);
+    }
 
     let author = FANZA_AUTHOR_REGEX.captures(html).and_then(|cap| {
         let extracted = cap

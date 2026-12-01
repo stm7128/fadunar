@@ -232,6 +232,74 @@ mod tests {
     }
 
     #[test]
+    fn parses_fanza_ld_json_with_product_precedence_and_fallbacks() {
+        let ld_html = include_str!("../tests/fixtures/fanza_work_ld_json.html");
+        let parsed = parse_fanza_html(
+            "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_111222/",
+            ld_html,
+        )
+        .unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("テスト作品 & Vol.1"));
+        assert_eq!(parsed.circle.as_deref(), Some("サークル(仮) 'EX'"));
+        assert_eq!(parsed.author.as_deref(), Some("作者X"));
+        assert_eq!(parsed.date.as_deref(), Some("2025-05-10"));
+        assert_eq!(parsed.genre.as_deref(), Some("ボイス"));
+        assert_eq!(parsed.cv.as_deref(), Some("声優A"));
+        assert_eq!(parsed.series.as_deref(), Some("テストシリーズ"));
+        assert!(evaluate_completeness(&parsed, "$AUTHOR/$TITLE").is_ok());
+
+        // Broken Product JSON falls back cleanly to CDATA + trailing-semicolon BreadcrumbList
+        let breadcrumb_only_html = r#"
+        <html><head>
+          <title>別表記タイトル</title>
+          <script type="application/ld+json">{invalid json</script>
+          <script type='application/ld+json' data-test="1">
+            //<![CDATA[
+              {"@type":"BreadcrumbList","itemListElement":[
+                {"@type":"ListItem","item":{"@id":"https://www.dmm.co.jp/dc/doujin/-/list/=/article=maker/id=1/","name":"パンくず &amp; サークル"}},
+                {"@type":"ListItem","item":{"@id":"https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_1/","name":"パンくず &#039;作品&#039;"}}
+              ]};
+            //]]>
+          </script>
+        </head></html>
+        "#;
+        let breadcrumb_parsed = parse_fanza_html(
+            "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_1/",
+            breadcrumb_only_html,
+        )
+        .unwrap();
+        assert_eq!(
+            breadcrumb_parsed.title.as_deref(),
+            Some("パンくず '作品'")
+        );
+        assert_eq!(
+            breadcrumb_parsed.circle.as_deref(),
+            Some("パンくず & サークル")
+        );
+
+        // Sanitization-empty ("...") and missing brand fall back to <title> without overwriting Product title;
+        // duplicate Product blocks obey first-valid-wins
+        let partial_html = r#"
+        <html><head>
+          <title>TitleFromTag(CircleFromTag)｜FANZA同人</title>
+          <script type="application/ld+json">
+            {"@type":"Product","name":"FirstValidTitle","brand":{"@type":"Brand","name":"..."}}
+          </script>
+          <script type="application/ld+json">
+            {"@type":"Product","name":"SecondTitleIgnored","brand":{"@type":"Brand","name":"   "}}
+          </script>
+        </head></html>
+        "#;
+        let partial_parsed = parse_fanza_html(
+            "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_2/",
+            partial_html,
+        )
+        .unwrap();
+        assert_eq!(partial_parsed.title.as_deref(), Some("FirstValidTitle"));
+        assert_eq!(partial_parsed.circle.as_deref(), Some("CircleFromTag"));
+    }
+
+    #[test]
     fn detects_age_gates_via_html_and_redirect_url() {
         let dlsite_gate = include_str!("../tests/fixtures/dlsite_age_gate.html");
         assert_eq!(
@@ -263,6 +331,28 @@ mod tests {
                 "<title>Title(Circle)｜FANZA同人</title>"
             ),
             Err(MetadataIssueKind::AgeGateOrBlocked)
+        );
+        let ld_json_product = r#"<script type="application/ld+json">{"@type":"Product","name":"Title","brand":{"name":"Circle"}}</script>"#;
+        assert_eq!(
+            parse_fanza_html(
+                "https://www.dmm.co.jp/age_check/=/declared=no/",
+                ld_json_product
+            ),
+            Err(MetadataIssueKind::AgeGateOrBlocked)
+        );
+        assert_eq!(
+            parse_fanza_html(
+                "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_123456/",
+                &format!("<p>あなたは18歳以上ですか？</p>{ld_json_product}")
+            ),
+            Err(MetadataIssueKind::AgeGateOrBlocked)
+        );
+        assert_eq!(
+            parse_fanza_html(
+                "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_123456/",
+                &format!("<p>指定されたページが見つかりません</p>{ld_json_product}")
+            ),
+            Err(MetadataIssueKind::NotFoundPage)
         );
     }
 
